@@ -921,6 +921,118 @@ func TestConnectDanmakuHandshakeHeartbeatAndReconnectBackoff(t *testing.T) {
 	}
 }
 
+func TestDouyuFilterAIDanmakuAndParrotDiscard(t *testing.T) {
+	var stream bytes.Buffer
+	frames := []string{
+		"type@=chatmsg/rid@=138243/nn@=ai1/txt@=隐藏AI弹幕/iaid@=1/dms@=4/",
+		"type@=chatmsg/rid@=138243/nn@=ai2/txt@=AI助手弹幕/dat@=4096/dms@=4/",
+		"type@=chatmsg/rid@=138243/nn@=bot1/txt@=机器人弹幕/robot@=1/dms@=4/",
+		"type@=chatmsg/rid@=138243/nn@=parrot1/txt@=复读机1/pdg@=25/pdk@=10/",
+		"type@=chatmsg/rid@=138243/nn@=parrot2/txt@=复读机2/pdg@=76/pdk@=85/",
+		"type@=chatmsg/rid@=138243/nn@=parrot3/txt@=复读机3/pdg@=40/pdk@=20/",
+		"type@=chatmsg/rid@=138243/nn@=human1/txt@=正常水友/iaid@=0/dat@=0/robot@=0/pdg@=45/pdk@=17/",
+		"type@=chatmsg/rid@=138243/nn@=human2/txt@=无pdg字段的正常水友/",
+		"type@=comm_chatmsg/cid@=sc_ai/chatmsg@=nn@A=ai_sc@Stxt@A=不该出现的SC@Siaid@A=1@S/",
+		"type@=comm_chatmsg/cid@=sc_ok/chatmsg@=nn@A=normal_sc@Stxt@A=正常SC@S/",
+	}
+	for _, f := range frames {
+		stream.Write(EncodeSTT(f))
+	}
+
+	rules := []parrotDiscardRule{
+		{
+			Key:      "pdg",
+			headPat:  []byte("pdg@="),
+			slashPat: []byte("/pdg@="),
+			Ranges:   []parrotRange{{From: 1, To: 25}, {From: 76, To: 99}},
+		},
+		{
+			Key:      "pdk",
+			headPat:  []byte("pdk@="),
+			slashPat: []byte("/pdk@="),
+			Ranges:   []parrotRange{{From: 20, To: 70}},
+		},
+	}
+
+	got := decodeSTTFramesFiltered(stream.Bytes(), time.Unix(1_700_000_000, 0), rules)
+	if len(got) != 3 {
+		t.Fatalf("filtered count = %d, want 3: %+v", len(got), got)
+	}
+	if got[0].Text != "正常水友" || got[1].Text != "无pdg字段的正常水友" || got[2].Text != "[SC] 正常SC" {
+		t.Fatalf("unexpected remaining messages: %+v", got)
+	}
+}
+
+func TestConnectDanmakuFetchesParrotDiscardAndFilters(t *testing.T) {
+	wsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+
+		rctx := r.Context()
+		for i := 0; i < 2; i++ {
+			if _, _, err := conn.Read(rctx); err != nil {
+				return
+			}
+		}
+
+		var batch bytes.Buffer
+		batch.Write(EncodeSTT("type@=chatmsg/nn@=ai_hidden/txt@=AI1/iaid@=1/"))
+		batch.Write(EncodeSTT("type@=chatmsg/nn@=ai_assist/txt@=AI2/dat@=4096/"))
+		batch.Write(EncodeSTT("type@=chatmsg/nn@=parrot/txt@=AI3/pdg@=10/pdk@=50/"))
+		batch.Write(EncodeSTT("type@=chatmsg/nn@=real_user/txt@=真人发言/pdg@=50/pdk@=85/"))
+		_ = conn.Write(rctx, websocket.MessageBinary, batch.Bytes())
+		_, _, _ = conn.Read(rctx)
+	}))
+	defer wsSrv.Close()
+
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/betard/138243":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"room": map[string]any{"room_id": 138243, "show_status": 1},
+			})
+		case "/wgapi/live/liveweb/roomapi/biz/getSwitch":
+			_, _ = w.Write([]byte(`{"code":0,"data":{"parrot_discard":[{"key":"pdg","range":[{"from":"1","to":"25"},{"from":76,"to":99}]},{"key":"pdk","range":[{"from":"20","to":"70"}]}]}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer apiSrv.Close()
+
+	u, _ := url.Parse(wsSrv.URL)
+	u.Scheme = "ws"
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	client := NewClient(apiSrv.Client(), nil)
+	client.WebBaseURL = apiSrv.URL
+	client.MobileBaseURL = apiSrv.URL
+	client.WSURL = u.String()
+
+	var (
+		mu       sync.Mutex
+		received []DanmakuMsg
+	)
+	err := client.ConnectDanmaku(ctx, "138243", func(m DanmakuMsg) {
+		mu.Lock()
+		received = append(received, m)
+		mu.Unlock()
+		cancel()
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("ConnectDanmaku returned %v, want context.Canceled", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(received) != 1 || received[0].User != "real_user" || received[0].Text != "真人发言" {
+		t.Fatalf("unexpected received messages: %+v", received)
+	}
+}
+
 func BenchmarkDouyuSignCached(b *testing.B) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{

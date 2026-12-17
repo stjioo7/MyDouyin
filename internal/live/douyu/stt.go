@@ -41,7 +41,29 @@ var (
 	sttSlashCol     = []byte("/col@=")
 	sttHeadCID      = []byte("cid@=")
 	sttSlashCID     = []byte("/cid@=")
+	sttHeadIAID     = []byte("iaid@=")
+	sttSlashIAID    = []byte("/iaid@=")
+	sttHeadDat      = []byte("dat@=")
+	sttSlashDat     = []byte("/dat@=")
+	sttHeadRobot    = []byte("robot@=")
+	sttSlashRobot   = []byte("/robot@=")
 )
+
+const (
+	douyuAIDanmakuDat = 4096
+)
+
+type parrotRange struct {
+	From int
+	To   int
+}
+
+type parrotDiscardRule struct {
+	Key      string
+	headPat  []byte
+	slashPat []byte
+	Ranges   []parrotRange
+}
 
 // EncodeSTT frames a Douyu STT command string into a 12-byte little-endian binary packet
 // with trailing NUL byte (msgType=689 client-to-server).
@@ -65,6 +87,10 @@ func DecodeSTTFrames(buf []byte) []DanmakuMsg {
 }
 
 func decodeSTTFramesAt(buf []byte, at time.Time) []DanmakuMsg {
+	return decodeSTTFramesFiltered(buf, at, nil)
+}
+
+func decodeSTTFramesFiltered(buf []byte, at time.Time, discardRules []parrotDiscardRule) []DanmakuMsg {
 	var out []DanmakuMsg
 	off := 0
 	for off+sttHeaderSize <= len(buf) && len(out) < maxMessagesPerPacket {
@@ -98,9 +124,13 @@ func decodeSTTFramesAt(buf []byte, at time.Time) []DanmakuMsg {
 		}
 
 		if isSC {
-			if msg, ok := parseDouyuCommChatSC(string(rawSlice), at); ok {
+			if msg, ok := parseDouyuCommChatSC(string(rawSlice), at, discardRules); ok {
 				out = append(out, msg)
 			}
+			continue
+		}
+
+		if shouldDropDouyuChatSlice(rawSlice, discardRules) {
 			continue
 		}
 
@@ -139,6 +169,86 @@ func decodeSTTFramesAt(buf []byte, at time.Time) []DanmakuMsg {
 		})
 	}
 	return out
+}
+
+func shouldDropDouyuChatSlice(raw []byte, discardRules []parrotDiscardRule) bool {
+	if b, ok := extractSTTFieldBytes(raw, sttHeadIAID, sttSlashIAID); ok {
+		if v, vok := parseSTTIntBytes(b); vok && v == 1 {
+			return true
+		}
+	}
+	if b, ok := extractSTTFieldBytes(raw, sttHeadDat, sttSlashDat); ok {
+		if v, vok := parseSTTIntBytes(b); vok && v == douyuAIDanmakuDat {
+			return true
+		}
+	}
+	if b, ok := extractSTTFieldBytes(raw, sttHeadRobot, sttSlashRobot); ok {
+		if v, vok := parseSTTIntBytes(b); vok && v == 1 {
+			return true
+		}
+	}
+	for _, rule := range discardRules {
+		if len(rule.headPat) == 0 {
+			continue
+		}
+		if b, ok := extractSTTFieldBytes(raw, rule.headPat, rule.slashPat); ok {
+			if v, vok := parseSTTIntBytes(b); vok && rule.matches(v) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func shouldDropDouyuChatMaps(discardRules []parrotDiscardRule, maps ...map[string]string) bool {
+	for _, m := range maps {
+		if len(m) == 0 {
+			continue
+		}
+		if v, ok := parseSTTIntString(m["iaid"]); ok && v == 1 {
+			return true
+		}
+		if v, ok := parseSTTIntString(m["dat"]); ok && v == douyuAIDanmakuDat {
+			return true
+		}
+		if v, ok := parseSTTIntString(m["robot"]); ok && v == 1 {
+			return true
+		}
+		for _, rule := range discardRules {
+			if v, ok := parseSTTIntString(m[rule.Key]); ok && rule.matches(v) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (r parrotDiscardRule) matches(v int) bool {
+	for _, rng := range r.Ranges {
+		if v >= rng.From && v <= rng.To {
+			return true
+		}
+	}
+	return false
+}
+
+func parseSTTIntString(raw string) (int, bool) {
+	if raw == "" {
+		return 0, false
+	}
+	return parseSTTIntBytes([]byte(raw))
+}
+
+func parseSTTIntBytes(raw []byte) (int, bool) {
+	s := strings.TrimSpace(string(raw))
+	if s == "" {
+		return 0, false
+	}
+	v, err := strconv.Atoi(s)
+	if err != nil {
+		return 0, false
+	}
+	return v, true
 }
 
 func hasSTTMarker(raw, headPat, slashPat []byte) bool {
@@ -341,9 +451,12 @@ func firstNonEmptySTT(vals ...string) string {
 	return ""
 }
 
-func parseDouyuCommChatSC(raw string, now time.Time) (DanmakuMsg, bool) {
+func parseDouyuCommChatSC(raw string, now time.Time, discardRules []parrotDiscardRule) (DanmakuMsg, bool) {
 	obj := parseSTTObject(raw)
 	nested := parseSTTObject(obj["chatmsg"])
+	if shouldDropDouyuChatMaps(discardRules, nested, obj) {
+		return DanmakuMsg{}, false
+	}
 	text := live.NormalizeSuperChatText(firstNonEmptySTT(nested["txt"], nested["content"], obj["txt"], obj["content"]))
 	if text == "" {
 		return DanmakuMsg{}, false

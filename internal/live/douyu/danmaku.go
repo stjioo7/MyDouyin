@@ -2,9 +2,12 @@ package douyu
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"math"
 	"net/http"
+	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -19,6 +22,7 @@ const (
 	wsDialTimeout            = 10 * time.Second
 	wsWriteTimeout           = 8 * time.Second
 	wsMaxReadBytes           = 4 << 20
+	switchConfigTimeout      = 3 * time.Second
 
 	reconnectBaseDelay = 3 * time.Second
 	reconnectMaxDelay  = 30 * time.Second
@@ -46,9 +50,11 @@ func (c *Client) ConnectDanmaku(ctx context.Context, roomID string, onMsg func(D
 		realRID = clean
 	}
 
+	discardRules := c.fetchParrotDiscard(ctx, realRID)
+
 	attempt := 0
 	for ctx.Err() == nil {
-		receivedAny, sessErr := c.runDanmakuSession(ctx, realRID, onMsg)
+		receivedAny, sessErr := c.runDanmakuSession(ctx, realRID, discardRules, onMsg)
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
 		}
@@ -108,7 +114,7 @@ func (c *Client) wsHTTPClient() *http.Client {
 	}
 }
 
-func (c *Client) runDanmakuSession(ctx context.Context, realRID string, onMsg func(DanmakuMsg)) (bool, error) {
+func (c *Client) runDanmakuSession(ctx context.Context, realRID string, discardRules []parrotDiscardRule, onMsg func(DanmakuMsg)) (bool, error) {
 	dialCtx, cancelDial := context.WithTimeout(ctx, wsDialTimeout)
 	conn, _, err := websocket.Dial(dialCtx, c.wsEndpoint(), &websocket.DialOptions{
 		HTTPClient: c.wsHTTPClient(),
@@ -173,13 +179,96 @@ func (c *Client) runDanmakuSession(ctx context.Context, realRID string, onMsg fu
 			return receivedAny, rerr
 		}
 		receivedAny = true
-		msgs := decodeSTTFramesAt(data, c.now())
+		msgs := decodeSTTFramesFiltered(data, c.now(), discardRules)
 		if onMsg != nil {
 			for _, m := range msgs {
 				onMsg(m)
 			}
 		}
 	}
+}
+
+type switchFlexInt struct {
+	val int
+	ok  bool
+}
+
+func (f *switchFlexInt) UnmarshalJSON(data []byte) error {
+	s := strings.TrimSpace(string(data))
+	if s == "" || s == "null" {
+		return nil
+	}
+	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
+		u, err := strconv.Unquote(s)
+		if err != nil {
+			return err
+		}
+		s = strings.TrimSpace(u)
+	}
+	if s == "" {
+		return nil
+	}
+	v, err := strconv.Atoi(s)
+	if err != nil {
+		return err
+	}
+	f.val = v
+	f.ok = true
+	return nil
+}
+
+type douyuSwitchResponse struct {
+	Code int `json:"code"`
+	Data struct {
+		ParrotDiscard []struct {
+			Key   string `json:"key"`
+			Range []struct {
+				From switchFlexInt `json:"from"`
+				To   switchFlexInt `json:"to"`
+			} `json:"range"`
+		} `json:"parrot_discard"`
+	} `json:"data"`
+}
+
+func (c *Client) fetchParrotDiscard(ctx context.Context, realRID string) []parrotDiscardRule {
+	if c.httpClient == nil || strings.TrimSpace(realRID) == "" {
+		return nil
+	}
+	qctx, cancel := context.WithTimeout(ctx, switchConfigTimeout)
+	defer cancel()
+
+	endpoint := c.webBase() + "/wgapi/live/liveweb/roomapi/biz/getSwitch?rid=" + url.QueryEscape(realRID)
+	body, err := c.doGet(qctx, endpoint, DesktopUA, c.roomReferer(realRID), "")
+	if err != nil {
+		return nil
+	}
+	var parsed douyuSwitchResponse
+	if err := json.Unmarshal(body, &parsed); err != nil || parsed.Code != 0 {
+		return nil
+	}
+	var rules []parrotDiscardRule
+	for _, rawRule := range parsed.Data.ParrotDiscard {
+		key := strings.TrimSpace(rawRule.Key)
+		if key == "" {
+			continue
+		}
+		var ranges []parrotRange
+		for _, r := range rawRule.Range {
+			if r.From.ok && r.To.ok && r.From.val <= r.To.val {
+				ranges = append(ranges, parrotRange{From: r.From.val, To: r.To.val})
+			}
+		}
+		if len(ranges) == 0 {
+			continue
+		}
+		rules = append(rules, parrotDiscardRule{
+			Key:      key,
+			headPat:  []byte(key + "@="),
+			slashPat: []byte("/" + key + "@="),
+			Ranges:   ranges,
+		})
+	}
+	return rules
 }
 
 func (c *Client) writeWSFrame(ctx context.Context, conn *websocket.Conn, pkt []byte) error {
