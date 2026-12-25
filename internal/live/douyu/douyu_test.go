@@ -1033,6 +1033,96 @@ func TestConnectDanmakuFetchesParrotDiscardAndFilters(t *testing.T) {
 	}
 }
 
+func TestConnectDanmakuRetriesParrotDiscardAndAppliesLive(t *testing.T) {
+	var switchCalls atomic.Int32
+	switchRecovered := make(chan struct{})
+
+	wsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+
+		rctx := r.Context()
+		for i := 0; i < 2; i++ {
+			if _, _, err := conn.Read(rctx); err != nil {
+				return
+			}
+		}
+
+		// Wait until background getSwitch retry succeeds, then send bot + real user on the same WS session.
+		select {
+		case <-switchRecovered:
+		case <-rctx.Done():
+			return
+		}
+
+		var batch bytes.Buffer
+		batch.Write(EncodeSTT("type@=chatmsg/nn@=bot_user/txt@=AI水军/pdg@=10/pdk@=50/"))
+		batch.Write(EncodeSTT("type@=chatmsg/nn@=real_user/txt@=恢复后真人发言/pdg@=50/pdk@=85/"))
+		_ = conn.Write(rctx, websocket.MessageBinary, batch.Bytes())
+		_, _, _ = conn.Read(rctx)
+	}))
+	defer wsSrv.Close()
+
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/betard/217331":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"room": map[string]any{"room_id": 217331, "show_status": 1},
+			})
+		case "/wgapi/live/liveweb/roomapi/biz/getSwitch":
+			if switchCalls.Add(1) == 1 {
+				http.Error(w, "temporary error", http.StatusServiceUnavailable)
+				return
+			}
+			_, _ = w.Write([]byte(`{"code":0,"data":{"parrot_discard":[{"key":"pdg","range":[{"from":"1","to":"25"}]}]}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer apiSrv.Close()
+
+	u, _ := url.Parse(wsSrv.URL)
+	u.Scheme = "ws"
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	client := NewClient(apiSrv.Client(), nil)
+	client.WebBaseURL = apiSrv.URL
+	client.MobileBaseURL = apiSrv.URL
+	client.WSURL = u.String()
+	client.switchRetryInterval = 15 * time.Millisecond
+	var loadedOnce sync.Once
+	client.onSwitchLoaded = func() {
+		loadedOnce.Do(func() { close(switchRecovered) })
+	}
+
+	var (
+		mu       sync.Mutex
+		received []DanmakuMsg
+	)
+	err := client.ConnectDanmaku(ctx, "217331", func(m DanmakuMsg) {
+		mu.Lock()
+		received = append(received, m)
+		mu.Unlock()
+		cancel()
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("ConnectDanmaku returned %v, want context.Canceled", err)
+	}
+	if calls := switchCalls.Load(); calls < 2 {
+		t.Fatalf("expected >=2 getSwitch calls after initial failure, got %d", calls)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(received) != 1 || received[0].User != "real_user" || received[0].Text != "恢复后真人发言" {
+		t.Fatalf("unexpected received messages after retry recovery: %+v", received)
+	}
+}
+
 func BenchmarkDouyuSignCached(b *testing.B) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{

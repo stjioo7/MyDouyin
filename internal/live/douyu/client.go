@@ -122,9 +122,11 @@ type Client struct {
 	ridMu    sync.RWMutex
 	ridCache map[string]string
 
-	nowFn             func() time.Time
-	sleepFn           func(ctx context.Context, d time.Duration) error
-	heartbeatInterval time.Duration
+	nowFn               func() time.Time
+	sleepFn             func(ctx context.Context, d time.Duration) error
+	heartbeatInterval   time.Duration
+	switchRetryInterval time.Duration
+	onSwitchLoaded      func()
 }
 
 func withDouyuTLS(hc *http.Client) *http.Client {

@@ -4,12 +4,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"log"
 	"math"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -18,11 +21,14 @@ import (
 )
 
 const (
-	defaultHeartbeatInterval = 45 * time.Second
-	wsDialTimeout            = 10 * time.Second
-	wsWriteTimeout           = 8 * time.Second
-	wsMaxReadBytes           = 4 << 20
-	switchConfigTimeout      = 3 * time.Second
+	defaultHeartbeatInterval   = 45 * time.Second
+	wsDialTimeout              = 10 * time.Second
+	wsWriteTimeout             = 8 * time.Second
+	wsMaxReadBytes             = 4 << 20
+	switchConfigTimeout        = 6 * time.Second
+	defaultSwitchRetryInterval = 5 * time.Second
+	switchMaxRetries           = 5
+	switchRetryMaxDelay        = 30 * time.Second
 
 	reconnectBaseDelay = 3 * time.Second
 	reconnectMaxDelay  = 30 * time.Second
@@ -50,11 +56,40 @@ func (c *Client) ConnectDanmaku(ctx context.Context, roomID string, onMsg func(D
 		realRID = clean
 	}
 
-	discardRules := c.fetchParrotDiscard(ctx, realRID)
+	var rulesPtr atomic.Pointer[[]parrotDiscardRule]
+	retryCtx, cancelRetry := context.WithCancel(ctx)
+	var retryWG sync.WaitGroup
+	defer func() {
+		cancelRetry()
+		retryWG.Wait()
+	}()
+
+	if rules, ferr := c.fetchParrotDiscard(ctx, realRID); ferr == nil {
+		rulesPtr.Store(&rules)
+		if c.onSwitchLoaded != nil {
+			c.onSwitchLoaded()
+		}
+		if len(rules) > 0 {
+			log.Printf("live: douyu %s parrot_discard loaded rules=%d", realRID, len(rules))
+		}
+	} else if ctx.Err() == nil {
+		log.Printf("live: douyu %s getSwitch failed (will retry): %v", realRID, ferr)
+		retryWG.Add(1)
+		go func() {
+			defer retryWG.Done()
+			c.retryFetchParrotDiscard(retryCtx, realRID, &rulesPtr)
+		}()
+	}
 
 	attempt := 0
 	for ctx.Err() == nil {
-		receivedAny, sessErr := c.runDanmakuSession(ctx, realRID, discardRules, onMsg)
+		if attempt > 0 && rulesPtr.Load() == nil {
+			if rules, ferr := c.fetchParrotDiscard(ctx, realRID); ferr == nil {
+				rulesPtr.Store(&rules)
+				log.Printf("live: douyu %s parrot_discard recovered on reconnect rules=%d", realRID, len(rules))
+			}
+		}
+		receivedAny, sessErr := c.runDanmakuSession(ctx, realRID, &rulesPtr, onMsg)
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
 		}
@@ -114,7 +149,43 @@ func (c *Client) wsHTTPClient() *http.Client {
 	}
 }
 
-func (c *Client) runDanmakuSession(ctx context.Context, realRID string, discardRules []parrotDiscardRule, onMsg func(DanmakuMsg)) (bool, error) {
+func (c *Client) retryFetchParrotDiscard(ctx context.Context, realRID string, rulesPtr *atomic.Pointer[[]parrotDiscardRule]) {
+	base := c.switchRetryInterval
+	if base <= 0 {
+		base = defaultSwitchRetryInterval
+	}
+	for i := 1; i <= switchMaxRetries; i++ {
+		if rulesPtr.Load() != nil || ctx.Err() != nil {
+			return
+		}
+		delay := min(time.Duration(i)*base, switchRetryMaxDelay)
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+		if rulesPtr.Load() != nil || ctx.Err() != nil {
+			return
+		}
+		rules, err := c.fetchParrotDiscard(ctx, realRID)
+		if err == nil {
+			rulesPtr.Store(&rules)
+			if c.onSwitchLoaded != nil {
+				c.onSwitchLoaded()
+			}
+			log.Printf("live: douyu %s parrot_discard recovered rules=%d (attempt=%d)", realRID, len(rules), i)
+			return
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		log.Printf("live: douyu %s getSwitch retry %d/%d failed: %v", realRID, i, switchMaxRetries, err)
+	}
+}
+
+func (c *Client) runDanmakuSession(ctx context.Context, realRID string, rulesPtr *atomic.Pointer[[]parrotDiscardRule], onMsg func(DanmakuMsg)) (bool, error) {
 	dialCtx, cancelDial := context.WithTimeout(ctx, wsDialTimeout)
 	conn, _, err := websocket.Dial(dialCtx, c.wsEndpoint(), &websocket.DialOptions{
 		HTTPClient: c.wsHTTPClient(),
@@ -179,6 +250,12 @@ func (c *Client) runDanmakuSession(ctx context.Context, realRID string, discardR
 			return receivedAny, rerr
 		}
 		receivedAny = true
+		var discardRules []parrotDiscardRule
+		if rulesPtr != nil {
+			if loaded := rulesPtr.Load(); loaded != nil {
+				discardRules = *loaded
+			}
+		}
 		msgs := decodeSTTFramesFiltered(data, c.now(), discardRules)
 		if onMsg != nil {
 			for _, m := range msgs {
@@ -230,9 +307,9 @@ type douyuSwitchResponse struct {
 	} `json:"data"`
 }
 
-func (c *Client) fetchParrotDiscard(ctx context.Context, realRID string) []parrotDiscardRule {
+func (c *Client) fetchParrotDiscard(ctx context.Context, realRID string) ([]parrotDiscardRule, error) {
 	if c.httpClient == nil || strings.TrimSpace(realRID) == "" {
-		return nil
+		return nil, nil
 	}
 	qctx, cancel := context.WithTimeout(ctx, switchConfigTimeout)
 	defer cancel()
@@ -240,11 +317,14 @@ func (c *Client) fetchParrotDiscard(ctx context.Context, realRID string) []parro
 	endpoint := c.webBase() + "/wgapi/live/liveweb/roomapi/biz/getSwitch?rid=" + url.QueryEscape(realRID)
 	body, err := c.doGet(qctx, endpoint, DesktopUA, c.roomReferer(realRID), "")
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	var parsed douyuSwitchResponse
-	if err := json.Unmarshal(body, &parsed); err != nil || parsed.Code != 0 {
-		return nil
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return nil, fmt.Errorf("decode getSwitch: %w", err)
+	}
+	if parsed.Code != 0 {
+		return nil, fmt.Errorf("getSwitch code=%d", parsed.Code)
 	}
 	var rules []parrotDiscardRule
 	for _, rawRule := range parsed.Data.ParrotDiscard {
@@ -268,7 +348,7 @@ func (c *Client) fetchParrotDiscard(ctx context.Context, realRID string) []parro
 			Ranges:   ranges,
 		})
 	}
-	return rules
+	return rules, nil
 }
 
 func (c *Client) writeWSFrame(ctx context.Context, conn *websocket.Conn, pkt []byte) error {
